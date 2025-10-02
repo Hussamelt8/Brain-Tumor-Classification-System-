@@ -1,0 +1,325 @@
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
+    QVBoxLayout, QHBoxLayout, QFileDialog, QComboBox, QProgressBar,
+    QMessageBox, QDialog, QDialogButtonBox, QTableWidget, QTableWidgetItem
+)
+from PySide6.QtGui import QPixmap, QFont, QPalette, QBrush, QImage
+from PySide6.QtCore import Qt, Signal, QObject
+import os, sys, threading, io
+import sys
+import os
+
+# إذا التطبيق مدموج بواسطة PyInstaller، ستكون الملفات المضافة متاحة داخل sys._MEIPASS
+if getattr(sys, 'frozen', False):
+    BASE_DIR = sys._MEIPASS
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# مسار مجلد الـ DLLs الذي سنضيفه مع PyInstaller (اسم الوجهة داخل الحزمة: openslide_bin)
+OPENSLIDE_BIN_IN_BUNDLE = os.path.join(BASE_DIR, "openslide_bin")
+if os.path.isdir(OPENSLIDE_BIN_IN_BUNDLE):
+    try:
+        os.add_dll_directory(OPENSLIDE_BIN_IN_BUNDLE)
+    except Exception:
+        # بعض نسخ بايثون القديمة قد لا تدعم add_dll_directory
+        pass
+
+# الآن استورد openslide بأمان
+try:
+    from openslide import OpenSlide
+except Exception:
+    OpenSlide = None
+from datetime import datetime
+import numpy as np
+import cv2
+from PIL import Image, ImageQt
+import tensorflow as tf
+import pandas as pd
+
+# ---------------- Model ----------------
+MODEL_PATH = "final_vgg16_model.h5"
+MODEL = tf.keras.models.load_model(MODEL_PATH)
+CLASS_NAMES = ["Glioblastoma Multiforme", "Low Grade Glioma"]
+
+try:
+    from openslide import OpenSlide
+except ImportError:
+    OpenSlide = None
+
+
+def generate_tissue_mask(thumbnail_rgb):
+    gray = cv2.cvtColor(thumbnail_rgb, cv2.COLOR_RGB2GRAY)
+    _, mask = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY_INV)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5), np.uint8))
+    return mask
+
+
+def process_sample(file_path, patient_info, patch_size=224, stride=224):
+    slide = OpenSlide(file_path)
+    thumb = slide.get_thumbnail((512,512)).convert("RGB")
+    thumb_np = np.array(thumb)
+
+    mask_small = generate_tissue_mask(thumb_np)
+    W, H = slide.level_dimensions[0]
+    h_s, w_s = mask_small.shape
+    scale_x, scale_y = W / w_s, H / h_s
+
+    patches = []
+    for y in range(0, h_s, stride):
+        for x in range(0, w_s, stride):
+            if mask_small[y, x] == 255:
+                X, Y = int(x * scale_x), int(y * scale_y)
+                patch = slide.read_region((X, Y), 0, (patch_size, patch_size)).convert("RGB")
+                patches.append(np.array(patch))
+
+    slide.close()
+    if not patches:
+        return {"error": "No tissue patches found."}
+
+    X_input = np.array([tf.keras.applications.vgg16.preprocess_input(p) for p in patches])
+    preds = MODEL.predict(X_input, verbose=0)
+
+    if preds.shape[1] == 1:  # Sigmoid
+        avg_score = np.mean(preds)
+        confidence = float(avg_score * 100)
+        label_idx = 1 if avg_score > 0.5 else 0
+    else:  # Softmax
+        avg_preds = np.mean(preds, axis=0)
+        label_idx = np.argmax(avg_preds)
+        confidence = float(avg_preds[label_idx] * 100)
+
+    label = CLASS_NAMES[label_idx]
+    buf_thumb = io.BytesIO(); thumb.save(buf_thumb, format='PNG')
+
+    return {"label": label, "confidence": confidence, "thumb": buf_thumb.getvalue(), "info": patient_info}
+
+
+# ---------------- Worker ----------------
+class WorkerSignals(QObject):
+    finished = Signal(dict)
+    error = Signal(str)
+
+
+class ProcessingWorker(threading.Thread):
+    def __init__(self, filepath, patient_info, signals=None):
+        super().__init__(daemon=True)
+        self.filepath = filepath
+        self.patient_info = patient_info
+        self.signals = signals or WorkerSignals()
+
+    def run(self):
+        try:
+            result = process_sample(self.filepath, self.patient_info)
+            self.signals.finished.emit(result)
+        except Exception as e:
+            self.signals.error.emit(str(e))
+
+
+# ---------------- Result Popup ----------------
+class ResultDialog(QDialog):
+    def __init__(self, result, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Classification Result")
+        self.setMinimumSize(400, 500)
+
+        layout = QVBoxLayout()
+        info = result["info"]
+        info_label = QLabel(
+            f"<b>Patient Information</b><br>"
+            f"Name: {info['name']}<br>"
+            f"ID: {info['id']}<br>"
+            f"Age: {info['age']}<br>"
+            f"Gender: {info['gender']}"
+        )
+        layout.addWidget(info_label)
+
+        result_label = QLabel(
+            f"<b>Prediction:</b> {result['label']}<br>"
+            f"<b>Confidence:</b> {result['confidence']:.2f}%"
+        )
+        layout.addWidget(result_label)
+
+        pix = QPixmap()
+        pix.loadFromData(result["thumb"])
+        img_label = QLabel()
+        img_label.setPixmap(pix.scaled(300,300,Qt.KeepAspectRatio))
+        layout.addWidget(img_label, alignment=Qt.AlignCenter)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+
+
+# ---------------- History Popup ----------------
+class HistoryDialog(QDialog):
+    def __init__(self, history, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("History Records")
+        self.setMinimumSize(700, 400)
+
+        layout = QVBoxLayout()
+        self.table = QTableWidget(len(history), 7)
+        self.table.setHorizontalHeaderLabels(
+            ["Date", "Name", "ID", "Age", "Gender", "Prediction", "Confidence"]
+        )
+        for i, h in enumerate(history):
+            self.table.setItem(i, 0, QTableWidgetItem(h["date"]))
+            self.table.setItem(i, 1, QTableWidgetItem(h["name"]))
+            self.table.setItem(i, 2, QTableWidgetItem(h["id"]))
+            self.table.setItem(i, 3, QTableWidgetItem(h["age"]))
+            self.table.setItem(i, 4, QTableWidgetItem(h["gender"]))
+            self.table.setItem(i, 5, QTableWidgetItem(h["prediction"]))
+            self.table.setItem(i, 6, QTableWidgetItem(f"{h['confidence']:.1f}%"))
+
+        self.table.cellDoubleClicked.connect(lambda row, col: self.show_detail(history[row]))
+        layout.addWidget(self.table)
+        self.setLayout(layout)
+
+    def show_detail(self, record):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("History Detail")
+        dialog.setMinimumSize(400, 500)
+        layout = QVBoxLayout()
+
+        info_label = QLabel(
+            f"<b>Patient Information</b><br>"
+            f"Name: {record['name']}<br>"
+            f"ID: {record['id']}<br>"
+            f"Age: {record['age']}<br>"
+            f"Gender: {record['gender']}"
+        )
+        layout.addWidget(info_label)
+
+        result_label = QLabel(
+            f"<b>Prediction:</b> {record['prediction']}<br>"
+            f"<b>Confidence:</b> {record['confidence']:.2f}%"
+        )
+        layout.addWidget(result_label)
+
+        if "thumb" in record:
+            pix = QPixmap()
+            pix.loadFromData(record["thumb"])
+            img_label = QLabel()
+            img_label.setPixmap(pix.scaled(250,250,Qt.KeepAspectRatio))
+            layout.addWidget(img_label, alignment=Qt.AlignCenter)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+
+        dialog.setLayout(layout)
+        dialog.exec()
+
+
+# ---------------- Main UI ----------------
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Brain Tumor Classifier")
+        self.setFixedSize(1000, 600)
+        self._filepath = None
+        self.history = []
+
+        # Left Column
+        left_layout = QVBoxLayout()
+        title = QLabel("Patient Information")
+        title.setFont(QFont("Arial", 14, QFont.Bold))
+        left_layout.addWidget(title)
+        self.name_input = QLineEdit(); self.name_input.setPlaceholderText("Name")
+        self.id_input = QLineEdit(); self.id_input.setPlaceholderText("ID")
+        self.age_input = QLineEdit(); self.age_input.setPlaceholderText("Age")
+        self.gender_combo = QComboBox(); self.gender_combo.addItems(["Male","Female"])
+        for widget in [self.name_input, self.id_input, self.age_input, self.gender_combo]:
+            left_layout.addWidget(widget); left_layout.addSpacing(15)
+        self.history_btn = QPushButton("History"); self.history_btn.clicked.connect(self.show_history)
+        left_layout.addWidget(self.history_btn)
+        left = QWidget(); left.setLayout(left_layout)
+
+        # Center Column with Background
+        center_layout = QVBoxLayout()
+        main_title = QLabel("Brain Tumor Classification System")
+        main_title.setFont(QFont("Arial", 20, QFont.Bold))
+        main_title.setAlignment(Qt.AlignCenter)
+        subtitle = QLabel("Glioblastoma Multiforme vs Low Grade Glioma")
+        subtitle.setFont(QFont("Arial", 12))
+        subtitle.setAlignment(Qt.AlignCenter)
+        center_layout.addWidget(main_title)
+        center_layout.addWidget(subtitle)
+
+        self.file_label = QLabel("No file selected"); self.file_label.setAlignment(Qt.AlignCenter)
+        self.browse_btn = QPushButton("Browse File"); self.browse_btn.clicked.connect(self.browse_file)
+        self.run_btn = QPushButton("Run Test"); self.run_btn.clicked.connect(self.run_test)
+        self.progress = QProgressBar(); self.progress.setVisible(False)
+
+        for w in [self.file_label, self.browse_btn, self.run_btn, self.progress]:
+            center_layout.addWidget(w); center_layout.addSpacing(20)
+
+        center = QWidget(); center.setLayout(center_layout)
+        bg = QImage("a.jpg")
+        if not bg.isNull():
+            palette = QPalette()
+            palette.setBrush(QPalette.Window, QBrush(bg.scaled(1000,600, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)))
+            center.setAutoFillBackground(True)
+            center.setPalette(palette)
+
+        # Main Layout
+        main_layout = QHBoxLayout()
+        main_layout.addWidget(left,1)
+        main_layout.addWidget(center,2)
+        container = QWidget(); container.setLayout(main_layout)
+        self.setCentralWidget(container)
+
+        # Signals
+        self.signals = WorkerSignals()
+        self.signals.finished.connect(self.on_finished)
+        self.signals.error.connect(self.on_error)
+
+    def browse_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select WSI", "", "WSI (*.svs *.tif);;Images (*.png *.jpg)")
+        if path:
+            self._filepath = path
+            self.file_label.setText(os.path.basename(path))
+
+    def run_test(self):
+        if not self._filepath:
+            QMessageBox.warning(self, "Error", "Please select a file.")
+            return
+        patient_info = {"name": self.name_input.text(), "id": self.id_input.text(), "age": self.age_input.text(), "gender": self.gender_combo.currentText()}
+        if not all(patient_info.values()):
+            QMessageBox.warning(self, "Error", "Fill all patient info.")
+            return
+        self.progress.setVisible(True); self.progress.setValue(30)
+        worker = ProcessingWorker(self._filepath, patient_info, signals=self.signals)
+        worker.start()
+
+    def on_finished(self, result):
+        self.progress.setVisible(False)
+        dialog = ResultDialog(result, self)
+        dialog.exec()
+        info = result["info"]
+        record = {
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "name": info["name"], "id": info["id"], "age": info["age"], "gender": info["gender"],
+            "prediction": result["label"], "confidence": result["confidence"], "thumb": result["thumb"]
+        }
+        self.history.append(record)
+
+    def on_error(self, msg):
+        QMessageBox.critical(self, "Error", msg)
+        self.progress.setVisible(False)
+
+    def show_history(self):
+        if not self.history:
+            QMessageBox.information(self, "History", "No records yet.")
+            return
+        dlg = HistoryDialog(self.history, self)
+        dlg.exec()
+
+
+# ---------------- Run ----------------
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
